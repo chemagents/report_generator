@@ -1,0 +1,30 @@
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# Local tooling
+.claude/
+
+# SQLite databases
+*.db
+
+# Node dependencies and build artifacts
+node_modules/
+dist/
+build/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store

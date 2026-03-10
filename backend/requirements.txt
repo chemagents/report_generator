@@ -1,0 +1,12 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+sqlalchemy==2.0.36
+python-dotenv==1.0.1
+httpx==0.28.1
+python-multipart==0.0.20
+playwright==1.49.1
+weasyprint==63.1
+markdown==3.7
+pydantic==2.10.4
+aiosqlite==0.20.0
+python-docx==1.2.0
