@@ -1,0 +1,25 @@
+{
+  "report_message": {
+    "content": {
+      "parts": [
+        "## Patent Landscape\n\nRadiopharmaceutical developers in Russia and the EAEU rely on layered protection for isotope composition, ligands, and manufacturing workflows. The most recent patents highlight the shift toward Lu-177 and Ac-225 platform claims for theranostics. \ue200cite\ue202turn1search0\ue201 Public guidance also emphasizes localization, GMP traceability, and dossier harmonization across EAEU procedures. \ue200cite\ue202turn1search1\ue201"
+      ]
+    },
+    "metadata": {
+      "content_references": [
+        {
+          "title": "Rospatent patent review",
+          "url": "https://example.com/patents/lu177"
+        },
+        {
+          "title": "EAEU regulatory guidance",
+          "url": "https://example.com/regulation/eaeu-guidance"
+        }
+      ],
+      "safe_urls": [
+        "https://example.com/patents/lu177",
+        "https://example.com/regulation/eaeu-guidance"
+      ]
+    }
+  }
+}

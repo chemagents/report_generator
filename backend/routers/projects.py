@@ -2,11 +2,21 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
-from database import get_db, Project, Outline, ResearchQuestion, Report
+from database import get_db, Project, Outline, ResearchQuestion, ResearchResult, Report
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+def _latest_result_artifact_json(result: ResearchResult, artifact_kind: str):
+    artifacts = result.__dict__.get("artifacts")
+    if not artifacts:
+        return None
+    matching = [artifact for artifact in artifacts if artifact.artifact_kind == artifact_kind and artifact.content_json is not None]
+    if not matching:
+        return None
+    return max(matching, key=lambda artifact: artifact.id).content_json
 
 
 class ProjectCreate(BaseModel):
@@ -20,8 +30,7 @@ class ProjectOut(BaseModel):
     theme_question: str
     status: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 @router.post("", response_model=ProjectOut)
@@ -46,7 +55,7 @@ async def get_project(project_id: int, db: AsyncSession = Depends(get_db)):
         .where(Project.id == project_id)
         .options(
             selectinload(Project.outline),
-            selectinload(Project.questions).selectinload(ResearchQuestion.results),
+            selectinload(Project.questions).selectinload(ResearchQuestion.results).selectinload(ResearchResult.artifacts),
             selectinload(Project.reports),
         )
     )
@@ -69,7 +78,33 @@ async def get_project(project_id: int, db: AsyncSession = Depends(get_db)):
                 "excluded": bool(q.excluded),
                 "draft_url": q.draft_url or "",
                 "results": [
-                    {"id": r.id, "source_type": r.source_type, "source_url": r.source_url}
+                    {
+                        "id": r.id,
+                        "source_type": r.source_type,
+                        "source_url": r.source_url,
+                        "original_artifact_path": r.original_artifact_path,
+                        "mime_type": r.mime_type,
+                        "checksum": r.checksum,
+                        "archive_path": r.archive_path,
+                        "archive_status": r.archive_status,
+                        "archive_retryable": r.archive_status == "failed",
+                        "citation_extraction_status": r.citation_extraction_status,
+                        "topic_relevance_status": r.topic_relevance_status,
+                        "source_quality_status": r.source_quality_status,
+                        "source_qc": _latest_result_artifact_json(r, "source_qc"),
+                        "source_review": _latest_result_artifact_json(r, "source_review"),
+                        "ingestion_warnings": r.ingestion_warnings or [],
+                        "artifacts": [
+                            {
+                                "id": artifact.id,
+                                "artifact_kind": artifact.artifact_kind,
+                                "mime_type": artifact.mime_type,
+                                "storage_path": artifact.storage_path,
+                                "checksum": artifact.checksum,
+                            }
+                            for artifact in r.artifacts
+                        ],
+                    }
                     for r in q.results
                 ],
             }

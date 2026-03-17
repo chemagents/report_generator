@@ -4,9 +4,14 @@ import re
 import markdown
 from weasyprint import HTML
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Pt, Cm, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.table import WD_TABLE_ALIGNMENT
+
+
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 
 
 def markdown_to_html(md_content: str) -> str:
@@ -65,6 +70,10 @@ def markdown_to_html(md_content: str) -> str:
         margin: 1em 0;
         padding: 0.5em 1em;
         color: #666;
+    }}
+    a {{
+        color: #0a58ca;
+        text-decoration: underline;
     }}
     .references {{
         font-size: 10pt;
@@ -215,7 +224,33 @@ def export_docx(md_content: str) -> bytes:
     return buf.getvalue()
 
 
-def _add_rich_text(paragraph, text: str):
+def _add_hyperlink(paragraph, url: str, text: str):
+    part = paragraph.part
+    rel_id = part.relate_to(url, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", is_external=True)
+
+    hyperlink = OxmlElement("w:hyperlink")
+    hyperlink.set(qn("r:id"), rel_id)
+
+    run = OxmlElement("w:r")
+    run_props = OxmlElement("w:rPr")
+
+    color = OxmlElement("w:color")
+    color.set(qn("w:val"), "0A58CA")
+    run_props.append(color)
+
+    underline = OxmlElement("w:u")
+    underline.set(qn("w:val"), "single")
+    run_props.append(underline)
+
+    run.append(run_props)
+    text_element = OxmlElement("w:t")
+    text_element.text = text
+    run.append(text_element)
+    hyperlink.append(run)
+    paragraph._p.append(hyperlink)
+
+
+def _add_formatted_text(paragraph, text: str):
     """Add text to a paragraph, handling **bold**, *italic*, <sub> and <sup> inline."""
     # Split on bold/italic markers
     parts = re.split(r"(\*\*\*.*?\*\*\*|\*\*.*?\*\*|\*.*?\*)", text)
@@ -248,3 +283,14 @@ def _add_rich_text(paragraph, text: str):
                 run.font.subscript = True
             elif sup_match:
                 run.font.superscript = True
+
+
+def _add_rich_text(paragraph, text: str):
+    cursor = 0
+    for match in MARKDOWN_LINK_RE.finditer(text):
+        if match.start() > cursor:
+            _add_formatted_text(paragraph, text[cursor:match.start()])
+        _add_hyperlink(paragraph, match.group(2), match.group(1))
+        cursor = match.end()
+    if cursor < len(text):
+        _add_formatted_text(paragraph, text[cursor:])

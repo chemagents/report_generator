@@ -1,7 +1,11 @@
 import json
 import logging
+import time
+from datetime import datetime, timezone
+from uuid import uuid4
+
 import httpx
-from config import OPENROUTER_API_KEY, DEFAULT_MODEL
+from config import OPENROUTER_API_KEY, DEFAULT_MODEL, OPENROUTER_LOG_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -10,7 +14,8 @@ OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 # --- Russian scientific report synthesis prompts ---
 
 SYSTEM_PROFILE = """Ты старший научный аналитик НИИ РАН. Пиши на русском языке связный научно-аналитический текст.
-Сохраняй доказательность: факты подкрепляй ссылками. Сохраняй все URL, DOI, номера патентов и НПА из исходных материалов.
+Сохраняй доказательность: факты подкрепляй source IDs из предоставленного реестра источников. Не выдумывай новые source IDs.
+Сохраняй все URL, DOI, номера патентов и НПА из исходных материалов, но не печатай библиографию вручную, если не попросят отдельно.
 Показывай причинно-следственные связи, механизмы, ограничения данных и противоречия источников.
 Тон: научный, точный, читаемый, пригодный для экспертного рецензирования.
 Химические формулы записывай с HTML-тегами подстрочного/надстрочного текста: H<sub>2</sub>O, Ca<sup>2+</sup>, NO<sub>3</sub><sup>−</sup>, Fe<sub>2</sub>O<sub>3</sub>."""
@@ -35,15 +40,17 @@ DRAFT_PROMPT = """Ты пишешь полный научно-аналитиче
 10. Сценарный анализ на 12-24 месяца (1000+ слов) — минимум 3 сценария
 11. Карта рисков и меры снижения (1000+ слов) — таблица рисков
 12. Итоговые выводы для научно-технологической стратегии (800+ слов)
-13. Пробелы данных и приоритетные следующие исследовательские вопросы (500+ слов)
-14. Библиография — ВСЕ URL, DOI, номера патентов, НПА из исходных материалов
+14. Библиография — НЕ ПИШИ вручную; она будет собрана автоматически после генерации отчета
 
 СТРОГИЕ ПРАВИЛА ФОРМАТА:
 - Выдай текст отчета в формате Markdown. Начни сразу с ## 1. Аннотация.
 - Пиши ТОЛЬКО на русском языке (кроме URL, DOI, названий документов, международных аббревиатур).
 - Связный научный текст с логическими переходами. Буллеты — только где улучшают читаемость.
-- Сохраняй ВСЕ конкретные URL, DOI, номера патентов и НПА из исходных материалов.
-- Ссылки в тексте оформляй как сноски [номер]. В конце отчета — единый список библиографии с ГЛОБАЛЬНОЙ нумерацией.
+- Сохраняй ВСЕ конкретные URL, DOI, номера патентов и НПА из исходных материалов через корректные source IDs.
+- Ссылки в тексте оформляй ТОЛЬКО как inline citations вида [SRC-001] или [SRC-001, SRC-014].
+- Не выдумывай новые source IDs. Используй только те source IDs, которые есть в реестре источников.
+- Не печатай вручную финальную библиографию и не добавляй раздел 14 в конце: он будет собран автоматически.
+- Не включай в основной отчет разделы с критикой, пробелами данных, следующими исследовательскими вопросами или source appendix: они сохраняются отдельно как дополнительные материалы.
 - Не выдумывай факты, числа, статусы патентов, нормы права.
 - Добавляй содержательные markdown-таблицы где уместно.
 - Химические формулы оформляй HTML-тегами: H<sub>2</sub>O, CO<sub>2</sub>, Ca<sup>2+</sup>.
@@ -77,7 +84,10 @@ REVISE_PROMPT = """Ты ревизор научно-аналитического
 - Исправь все проблемы, указанные в критике.
 - Расширь слабые разделы, добавь недостающие данные из исходных материалов.
 - Не сокращай то, что уже хорошо написано.
-- Сохрани формат Markdown, глобальную нумерацию ссылок, таблицы.
+- Сохрани формат Markdown, inline citations вида [SRC-001], таблицы.
+- Не выдумывай новые source IDs. Используй только source IDs из реестра источников.
+- Не добавляй вручную раздел библиографии: он будет собран автоматически после ревизии.
+- Не включай в основной отчет разделы с критикой, пробелами данных, следующими исследовательскими вопросами или source appendix: они сохраняются отдельно.
 - Химические формулы: H<sub>2</sub>O, Ca<sup>2+</sup>.
 - Минимальный объем: 18000 слов.
 - Начни сразу с ## 1. Аннотация.
@@ -88,48 +98,118 @@ REVISE_PROMPT = """Ты ревизор научно-аналитического
 _model_limits: dict[str, int] = {}  # model_id -> max_completion_tokens
 
 
+def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
+    redacted = {}
+    for key, value in headers.items():
+        if key.lower() == "authorization":
+            redacted[key] = "Bearer ***"
+        else:
+            redacted[key] = value
+    return redacted
+
+
+def _write_openrouter_log(payload: dict):
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    request_id = payload.get("request_id", "unknown")
+    path = OPENROUTER_LOG_DIR / f"{ts}_{request_id}.json"
+    try:
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        logger.exception("Failed to write OpenRouter request log")
+
+
+async def _openrouter_request(
+    method: str,
+    endpoint: str,
+    *,
+    json_payload: dict | None = None,
+    timeout: float = 120.0,
+) -> httpx.Response:
+    request_id = uuid4().hex
+    request_started_at = datetime.now(timezone.utc).isoformat()
+    started = time.perf_counter()
+
+    url = f"{OPENROUTER_BASE}{endpoint}"
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}"}
+    if json_payload is not None:
+        headers["Content-Type"] = "application/json"
+
+    response = None
+    error = None
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.request(method, url, headers=headers, json=json_payload)
+            return response
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        payload = {
+            "request_id": request_id,
+            "request_started_at": request_started_at,
+            "response_received_at": datetime.now(timezone.utc).isoformat(),
+            "elapsed_ms": elapsed_ms,
+            "method": method,
+            "endpoint": endpoint,
+            "url": url,
+            "request": {
+                "headers": _redact_headers(headers),
+                "json": json_payload,
+            },
+            "response": None,
+            "error": error,
+        }
+
+        if response is not None:
+            try:
+                response_body = response.json()
+            except Exception:
+                response_body = response.text
+            payload["response"] = {
+                "status_code": response.status_code,
+                "headers": dict(response.headers),
+                "body": response_body,
+            }
+
+        _write_openrouter_log(payload)
+
+
 async def _fetch_model_limits() -> dict[str, int]:
     """Fetch and cache max_completion_tokens for all models."""
     if _model_limits:
         return _model_limits
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.get(
-                f"{OPENROUTER_BASE}/models",
-                headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"},
-            )
-            resp.raise_for_status()
-            for m in resp.json()["data"]:
-                limit = (m.get("top_provider") or {}).get("max_completion_tokens")
-                if limit:
-                    _model_limits[m["id"]] = int(limit)
+        resp = await _openrouter_request("GET", "/models")
+        resp.raise_for_status()
+        for m in resp.json()["data"]:
+            limit = (m.get("top_provider") or {}).get("max_completion_tokens")
+            if limit:
+                _model_limits[m["id"]] = int(limit)
     except Exception as e:
         logger.warning("Failed to fetch model limits: %s", e)
     return _model_limits
 
 
 async def list_models() -> list[dict]:
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{OPENROUTER_BASE}/models",
-            headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"},
-        )
-        resp.raise_for_status()
-        data = resp.json()["data"]
-        # Update limits cache while we have the data
-        for m in data:
-            limit = (m.get("top_provider") or {}).get("max_completion_tokens")
-            if limit:
-                _model_limits[m["id"]] = int(limit)
-        return [
-            {
-                "id": m["id"],
-                "name": m.get("name", m["id"]),
-                "pricing": m.get("pricing", {}),
-                "max_completion_tokens": (m.get("top_provider") or {}).get("max_completion_tokens"),
-            }
-            for m in sorted(data, key=lambda x: x.get("name", x["id"]))
-        ]
+    resp = await _openrouter_request("GET", "/models")
+    resp.raise_for_status()
+    data = resp.json()["data"]
+    # Update limits cache while we have the data
+    for m in data:
+        limit = (m.get("top_provider") or {}).get("max_completion_tokens")
+        if limit:
+            _model_limits[m["id"]] = int(limit)
+    return [
+        {
+            "id": m["id"],
+            "name": m.get("name", m["id"]),
+            "pricing": m.get("pricing", {}),
+            "max_completion_tokens": (m.get("top_provider") or {}).get("max_completion_tokens"),
+        }
+        for m in sorted(data, key=lambda x: x.get("name", x["id"]))
+    ]
 
 
 async def chat_completion(
@@ -148,29 +228,27 @@ async def chat_completion(
             f"а для синтеза требуется {max_tokens}. "
             f"Выберите модель с большим лимитом (например, google/gemini-2.5-flash или google/gemini-2.5-flash-lite)."
         )
-    async with httpx.AsyncClient(timeout=600.0) as client:
-        resp = await client.post(
-            f"{OPENROUTER_BASE}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            },
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    resp = await _openrouter_request(
+        "POST",
+        "/chat/completions",
+        json_payload=payload,
+        timeout=600.0,
+    )
+    if not resp.is_success:
+        body = resp.text
+        logger.error("OpenRouter %s for model=%s max_tokens=%s: %s", resp.status_code, model, max_tokens, body)
+        raise httpx.HTTPStatusError(
+            f"OpenRouter {resp.status_code}: {body[:500]}",
+            request=resp.request,
+            response=resp,
         )
-        if not resp.is_success:
-            body = resp.text
-            logger.error("OpenRouter %s for model=%s max_tokens=%s: %s", resp.status_code, model, max_tokens, body)
-            raise httpx.HTTPStatusError(
-                f"OpenRouter {resp.status_code}: {body[:500]}",
-                request=resp.request,
-                response=resp,
-            )
-        return resp.json()["choices"][0]["message"]["content"]
+    return resp.json()["choices"][0]["message"]["content"]
 
 
 def _parse_json_response(raw: str):
@@ -223,8 +301,7 @@ async def generate_outline(theme: str, model: str | None = None) -> str:
                 "10) Сценарный анализ на 12-24 месяца (минимум 3 сценария)\n"
                 "11) Карта рисков и меры снижения\n"
                 "12) Итоговые выводы для научно-технологической стратегии\n"
-                "13) Пробелы данных и приоритетные следующие исследовательские вопросы\n"
-                "14) Библиография / приложение с ссылками\n\n"
+                "14) Библиография\n\n"
                 "Для каждого раздела добавь 3-6 подпунктов. Пиши на русском. Формат: Markdown с иерархическими заголовками."
             ),
         },
@@ -236,15 +313,21 @@ async def generate_outline(theme: str, model: str | None = None) -> str:
     return await chat_completion(messages, model=model, max_tokens=4096)
 
 
-async def generate_questions(outline: str, theme: str, model: str | None = None) -> list[str]:
+async def generate_questions(
+    outline: str,
+    theme: str,
+    model: str | None = None,
+    count: int = 6,
+) -> list[str]:
     messages = [
         {
             "role": "system",
             "content": (
-                "Ты стратег научных исследований. На основе плана отчета и темы сгенерируй 6-9 глубоких "
+                f"Ты стратег научных исследований. На основе плана отчета и темы сгенерируй ровно {count} глубоких "
                 "исследовательских вопросов на русском языке. Каждый вопрос должен быть достаточно развернутым "
                 "для проведения сессии глубокого исследования (через ChatGPT, Claude или Gemini).\n\n"
                 "Требования к вопросам:\n"
+                f"- Верни ровно {count} вопросов, без пропусков и объединения нескольких вопросов в один пункт.\n"
                 "- Вопросы должны покрывать разные разделы плана и в совокупности обеспечивать полноту отчета на 50-60 стр.\n"
                 "- Акцент на российскую/ЕАЭС специфику: патенты РФ/ЕАПО, регуляторика ГРЛС/Минздрав, "
                 "рынок РФ, госзакупки 44-ФЗ/223-ФЗ, ЖНВЛП, локализация производства.\n"
@@ -257,7 +340,11 @@ async def generate_questions(outline: str, theme: str, model: str | None = None)
         },
         {
             "role": "user",
-            "content": f"Тема: {theme}\n\nПлан отчета:\n{outline}\n\nСгенерируй 6-9 исследовательских вопросов как JSON-массив.",
+            "content": (
+                f"Тема: {theme}\n\n"
+                f"План отчета:\n{outline}\n\n"
+                f"Сгенерируй ровно {count} исследовательских вопросов как JSON-массив."
+            ),
         },
     ]
     raw = await chat_completion(messages, model=model, max_tokens=2048, temperature=0.5)
@@ -296,7 +383,7 @@ async def generate_refinement_questions(
 async def generate_draft(
     theme: str,
     outline: str,
-    research_texts: list[str],
+    research_materials: str,
     model: str | None = None,
     comments: str = "",
 ) -> tuple[str, str]:
@@ -304,11 +391,6 @@ async def generate_draft(
 
     Returns (report_content, critique_text).
     """
-    combined_research = "\n\n---\n\n".join(
-        f"=== МАТЕРИАЛ {i+1} из {len(research_texts)} ===\n{text}"
-        for i, text in enumerate(research_texts)
-    )
-
     comments_section = ""
     if comments:
         comments_section = f"Дополнительные указания от пользователя:\n{comments}"
@@ -319,7 +401,7 @@ async def generate_draft(
 
     user_msg = (
         f"{prompt}\n\n"
-        f"Deep-research материалы ({len(research_texts)} шт.):\n{combined_research}"
+        f"Deep-research материалы и реестр источников:\n{research_materials}"
     )
 
     messages = [
@@ -348,16 +430,11 @@ async def revise_draft(
     theme: str,
     draft: str,
     critique: str,
-    research_texts: list[str],
+    research_materials: str,
     model: str | None = None,
     comments: str = "",
 ) -> str:
     """Revise a report draft based on critique. Returns the revised report."""
-    combined_research = "\n\n---\n\n".join(
-        f"=== МАТЕРИАЛ {i+1} из {len(research_texts)} ===\n{text}"
-        for i, text in enumerate(research_texts)
-    )
-
     comments_section = ""
     if comments:
         comments_section = f"Дополнительные указания от пользователя:\n{comments}"
@@ -369,7 +446,7 @@ async def revise_draft(
     user_msg = (
         f"{prompt}\n\n"
         f"ЧЕРНОВИК ОТЧЕТА:\n{draft}\n\n"
-        f"Deep-research материалы ({len(research_texts)} шт.):\n{combined_research}"
+        f"Deep-research материалы и реестр источников:\n{research_materials}"
     )
 
     messages = [

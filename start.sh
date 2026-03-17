@@ -3,18 +3,20 @@
 
 cd "$(dirname "$0")"
 
+HOST="${DEV_HOST:-localhost}"
+
 echo "Starting backend..."
-(cd backend && ../venv/bin/uvicorn main:app --reload --host 10.0.5.55 --port 8000) &
+(cd backend && ../venv/bin/uvicorn main:app --reload --host "$HOST" --port 8000) &
 BACKEND_PID=$!
 
 echo "Starting frontend..."
-(cd frontend && npm run dev -- --host 10.0.5.55) &
+(cd frontend && npm run dev -- --host "$HOST") &
 FRONTEND_PID=$!
 
 echo ""
-echo "Backend:  http://10.0.5.55:8000"
-echo "Frontend: http://10.0.5.55:5173"
-echo "API docs: http://10.0.5.55:8000/docs"
+echo "Backend:  http://$HOST:8000"
+echo "Frontend: http://$HOST:5173"
+echo "API docs: http://$HOST:8000/docs"
 echo ""
 echo "Press Ctrl+C to stop both servers"
 

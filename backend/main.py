@@ -6,11 +6,10 @@ from fastapi.middleware.cors import CORSMiddleware
 import httpx
 
 from database import init_db
-from config import OPENROUTER_API_KEY
 from routers import projects, research, reports
+from services import llm
 
 logger = logging.getLogger(__name__)
-OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 
 
 @asynccontextmanager
@@ -32,7 +31,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://10.0.5.55:5173", "http://localhost:5173"],
+    allow_origins=["http://10.0.5.55:5173", "http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -45,17 +44,8 @@ app.include_router(reports.router)
 
 @app.get("/api/models")
 async def list_models():
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"{OPENROUTER_BASE}/models",
-            headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"},
-        )
-        resp.raise_for_status()
-        data = resp.json()["data"]
-        return [
-            {"id": m["id"], "name": m.get("name", m["id"])}
-            for m in sorted(data, key=lambda x: x.get("name", x["id"]))
-        ]
+    models = await llm.list_models()
+    return [{"id": m["id"], "name": m.get("name", m["id"])} for m in models]
 
 
 @app.get("/api/health")

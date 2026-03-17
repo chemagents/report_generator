@@ -16,6 +16,11 @@ env/
 
 # SQLite databases
 *.db
+backend/data/uploads/
+backend/data/research_sources/
+backend/data/source_artifacts/
+backend/data/report_exports/
+backend/data/openrouter_logs/
 
 # Node dependencies and build artifacts
 node_modules/

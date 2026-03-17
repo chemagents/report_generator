@@ -1,4 +1,6 @@
-const BASE = "http://10.0.5.55:8000/api";
+const BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  `${window.location.protocol}//${window.location.hostname}:8000/api`;
 
 async function request(path: string, options?: RequestInit) {
   let res: Response;
@@ -51,11 +53,11 @@ export async function generateOutline(projectId: number, model?: string) {
   ).json();
 }
 
-export async function generateQuestions(projectId: number, model?: string) {
+export async function generateQuestions(projectId: number, model?: string, count?: number) {
   return (
     await request(`/projects/${projectId}/questions`, {
       method: "POST",
-      body: JSON.stringify({ model }),
+      body: JSON.stringify({ model, count }),
     })
   ).json();
 }
@@ -100,6 +102,40 @@ export async function uploadResearch(questionId: number, file: File) {
     throw new Error(err.detail || res.statusText);
   }
   return res.json();
+}
+
+export async function retryResearchArchive(resultId: number) {
+  return (
+    await request(`/research/${resultId}/retry-archive`, {
+      method: "POST",
+    })
+  ).json();
+}
+
+export async function reviewResearchResult(
+  resultId: number,
+  sourceQualityStatus: string,
+  topicRelevanceStatus?: string,
+  note?: string,
+) {
+  return (
+    await request(`/research/${resultId}/review`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        source_quality_status: sourceQualityStatus,
+        topic_relevance_status: topicRelevanceStatus,
+        note: note || "",
+      }),
+    })
+  ).json();
+}
+
+export async function runProjectSourceQc(projectId: number) {
+  return (
+    await request(`/projects/${projectId}/source-qc`, {
+      method: "POST",
+    })
+  ).json();
 }
 
 export async function synthesizeReport(
@@ -165,17 +201,41 @@ export async function refineReport(projectId: number, model?: string) {
   ).json();
 }
 
+export async function runReportQc(projectId: number, version?: number) {
+  return (
+    await request(`/projects/${projectId}/qc`, {
+      method: "POST",
+      body: JSON.stringify({ version }),
+    })
+  ).json();
+}
+
+export async function getReportDebugSources(projectId: number, version?: number) {
+  const qs = version != null ? `?version=${version}` : "";
+  return (await request(`/projects/${projectId}/debug/sources${qs}`)).json();
+}
+
+export async function getReportQcFailures(projectId: number) {
+  return (await request(`/projects/${projectId}/debug/qc-failures`)).json();
+}
+
 export async function listModels() {
   return (await request("/models")).json();
 }
 
-export function exportPdfUrl(projectId: number, version?: number) {
-  const qs = version != null ? `?version=${version}` : "";
+export function exportPdfUrl(projectId: number, version?: number, allowDraft?: boolean) {
+  const params = new URLSearchParams();
+  if (version != null) params.set("version", String(version));
+  if (allowDraft) params.set("allow_draft", "1");
+  const qs = params.toString() ? `?${params.toString()}` : "";
   return `${BASE}/projects/${projectId}/export/pdf${qs}`;
 }
 
-export function exportMdUrl(projectId: number, version?: number) {
-  const qs = version != null ? `?version=${version}` : "";
+export function exportMdUrl(projectId: number, version?: number, allowDraft?: boolean) {
+  const params = new URLSearchParams();
+  if (version != null) params.set("version", String(version));
+  if (allowDraft) params.set("allow_draft", "1");
+  const qs = params.toString() ? `?${params.toString()}` : "";
   return `${BASE}/projects/${projectId}/export/md${qs}`;
 }
 
@@ -194,7 +254,25 @@ export async function deleteQuestion(questionId: number) {
   ).json();
 }
 
-export function exportDocxUrl(projectId: number, version?: number) {
-  const qs = version != null ? `?version=${version}` : "";
+export function exportDocxUrl(projectId: number, version?: number, allowDraft?: boolean) {
+  const params = new URLSearchParams();
+  if (version != null) params.set("version", String(version));
+  if (allowDraft) params.set("allow_draft", "1");
+  const qs = params.toString() ? `?${params.toString()}` : "";
   return `${BASE}/projects/${projectId}/export/docx${qs}`;
+}
+
+export function exportSupplementMdUrl(projectId: number, version?: number) {
+  const qs = version != null ? `?version=${version}` : "";
+  return `${BASE}/projects/${projectId}/export/supplement/md${qs}`;
+}
+
+export function exportSupplementPdfUrl(projectId: number, version?: number) {
+  const qs = version != null ? `?version=${version}` : "";
+  return `${BASE}/projects/${projectId}/export/supplement/pdf${qs}`;
+}
+
+export function exportSupplementDocxUrl(projectId: number, version?: number) {
+  const qs = version != null ? `?version=${version}` : "";
+  return `${BASE}/projects/${projectId}/export/supplement/docx${qs}`;
 }
